@@ -1,12 +1,13 @@
 use super::comment::inline_comment;
-use super::line::format_instr_line;
+use super::line::{format_instr_line, format_standalone_comment};
 use super::operand::format_operands;
-use super::util::{INDENT, round_up_4, spacing};
+use super::util::{INDENT, pad, round_up_4, spacing};
 use crate::ast::{Label, Line};
 
 /// Format a batch of lines that belong to a single block.
 /// `code_mnemonic_width` and `code_comment_col` are file-wide values for
 /// instruction (code) blocks; data blocks compute their own per-block metrics.
+/// A comment in a block is the wrapped end of an inline one, and keeps its indent.
 pub(super) fn flush_block(
     output: &mut String,
     block: &mut Vec<&Line>,
@@ -69,13 +70,15 @@ fn format_instruction_block(
                 ..
             } => {
                 out.push_str(&format_instr_line(
-                    &b.mnemonic,
+                    &b.cased_mnemonic(upper),
                     mnemonic_width,
                     fmt_ops[i].as_deref(),
                     comment.as_deref(),
                     comment_col,
-                    upper,
                 ));
+            }
+            Line::CommentOnly { indent, text } => {
+                out.push_str(&format_standalone_comment(*indent, text));
             }
             _ => out.push('\n'),
         }
@@ -158,10 +161,9 @@ fn format_data_block(block: &[&Line], fmt_ops: &[Option<String>], upper: bool) -
                 out.push_str(&format_data_label_line(
                     name,
                     &metrics,
-                    body.as_ref().map(|b| b.mnemonic.as_str()),
+                    body.as_ref().map(|b| b.cased_mnemonic(upper)),
                     fmt_ops[i].as_deref(),
                     comment.as_deref(),
-                    upper,
                 ));
             }
             Line::Statement {
@@ -171,13 +173,15 @@ fn format_data_block(block: &[&Line], fmt_ops: &[Option<String>], upper: bool) -
                 ..
             } => {
                 out.push_str(&format_instr_line(
-                    &b.mnemonic,
+                    &b.cased_mnemonic(upper),
                     metrics.mnemonic_width,
                     fmt_ops[i].as_deref(),
                     comment.as_deref(),
                     metrics.comment_col,
-                    upper,
                 ));
+            }
+            Line::CommentOnly { indent, text } => {
+                out.push_str(&format_standalone_comment(*indent, text));
             }
             _ => out.push('\n'),
         }
@@ -188,10 +192,9 @@ fn format_data_block(block: &[&Line], fmt_ops: &[Option<String>], upper: bool) -
 fn format_data_label_line(
     name: &str,
     metrics: &DataBlockMetrics,
-    mnemonic: Option<&str>,
+    mnemonic: Option<String>,
     ops: Option<&str>,
     comment: Option<&str>,
-    upper: bool,
 ) -> String {
     let DataBlockMetrics {
         label_width,
@@ -202,14 +205,11 @@ fn format_data_label_line(
     let mut out = indent;
     match mnemonic {
         Some(m) => {
-            let m_cased = if upper {
-                m.to_uppercase()
-            } else {
-                m.to_string()
+            let label_field = pad(name, label_width);
+            let content = match ops {
+                Some(ops) => label_field + &pad(&m, mnemonic_width) + ops,
+                None => label_field + &m,
             };
-            let label_field = format!("{name:<label_width$}");
-            let mnemonic_field = format!("{m_cased:<mnemonic_width$}");
-            let content = format!("{}{}{}", label_field, mnemonic_field, ops.unwrap_or(""));
             let content_col = INDENT + content.len();
             out.push_str(&content);
             if let Some(c) = comment {
@@ -242,6 +242,7 @@ mod tests {
             body: Some(Body {
                 mnemonic: mnemonic.to_string(),
                 operands: operands.iter().map(|s| s.to_string()).collect(),
+                ..Body::default()
             }),
             comment: None,
         }
@@ -253,6 +254,7 @@ mod tests {
             body: Some(Body {
                 mnemonic: mnemonic.to_string(),
                 operands: operands.iter().map(|s| s.to_string()).collect(),
+                ..Body::default()
             }),
             comment: Some(comment.to_string()),
         }
@@ -267,6 +269,7 @@ mod tests {
             body: Some(Body {
                 mnemonic: mnemonic.to_string(),
                 operands: operands.iter().map(|s| s.to_string()).collect(),
+                ..Body::default()
             }),
             comment: None,
         }
@@ -281,6 +284,7 @@ mod tests {
             body: Some(Body {
                 mnemonic: mnemonic.to_string(),
                 operands: operands.iter().map(|s| s.to_string()).collect(),
+                ..Body::default()
             }),
             comment: Some(comment.to_string()),
         }

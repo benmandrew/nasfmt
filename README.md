@@ -12,7 +12,7 @@ $ cargo install nasfmt
 
 ## Usage
 
-Format a file in place:
+Print a formatted file:
 
 ```sh
 $ nasfmt file.s
@@ -47,7 +47,7 @@ $ nasfmt --check tests/resources/main.s
 
 ## What it does
 
-- Normalises mnemonics, registers, and size prefixes to lowercase (`MOV RAX` → `mov rax`), or uppercase if the `--upper` flag is passed
+- Normalises mnemonics, registers, and size prefixes to lowercase (`MOV RAX` → `mov rax`), or uppercase if the `--upper` flag is passed. The name of a macro that the file defines keeps its case, as does any word that NASM does not know
 - Aligns operands and comments consistently within each instruction block
 - Ensures labels appear on their own line
 - Standardises spacing inside memory operands (`[rbp-8]` → `[rbp - 8]`)

@@ -19,7 +19,7 @@ struct FileMetrics {
 
 fn is_code_block_line(ln: &Line) -> bool {
     match ln {
-        Line::Blank | Line::Preprocessor(_) | Line::CommentOnly { .. } => false,
+        Line::Blank | Line::Preprocessor(_) | Line::Verbatim(_) | Line::CommentOnly { .. } => false,
         Line::Statement {
             label: Some(lbl), ..
         } if lbl.has_colon => false,
@@ -121,6 +121,7 @@ fn comment_indent_for(lines: &[Line], pos: usize) -> Option<usize> {
         match ln {
             Line::Blank | Line::CommentOnly { .. } => continue,
             Line::Preprocessor(_) => return Some(0),
+            Line::Verbatim(s) => return Some(s.len() - s.trim_start().len()),
             Line::Statement {
                 label: Some(lbl), ..
             } if lbl.has_colon => return Some(0),
@@ -143,84 +144,38 @@ pub fn format(lines: &[Line], upper: bool) -> String {
     let mut output = String::new();
     let mut current_block: Vec<&Line> = vec![];
     for (i, ln) in lines.iter().enumerate() {
-        match ln {
-            Line::Blank => {
-                block::flush_block(
-                    &mut output,
-                    &mut current_block,
-                    code_mnemonic_width,
-                    code_comment_col,
-                    upper,
-                );
-                output.push('\n');
-            }
-            Line::Preprocessor(s) => {
-                block::flush_block(
-                    &mut output,
-                    &mut current_block,
-                    code_mnemonic_width,
-                    code_comment_col,
-                    upper,
-                );
-                output.push_str(s);
-                output.push('\n');
-            }
-            Line::CommentOnly { indent, text } => {
-                block::flush_block(
-                    &mut output,
-                    &mut current_block,
-                    code_mnemonic_width,
-                    code_comment_col,
-                    upper,
-                );
-                let effective_indent = if is_comment_continuation(lines, i, *indent) {
-                    *indent
-                } else {
-                    comment_indent_for(lines, i).unwrap_or(*indent)
-                };
-                output.push_str(&line::format_standalone_comment(effective_indent, text));
+        let printed = match ln {
+            Line::Blank => "\n".to_string(),
+            Line::Preprocessor(s) | Line::Verbatim(s) => format!("{s}\n"),
+            Line::CommentOnly { indent, text } if !is_comment_continuation(lines, i, *indent) => {
+                let indent = comment_indent_for(lines, i).unwrap_or(*indent);
+                line::format_standalone_comment(indent, text)
             }
             Line::Statement {
                 label: Some(lbl),
-                body,
                 comment,
-            } if lbl.has_colon => {
-                block::flush_block(
-                    &mut output,
-                    &mut current_block,
-                    code_mnemonic_width,
-                    code_comment_col,
-                    upper,
-                );
-                output.push_str(&line::format_code_label(
-                    lbl,
-                    body.as_ref(),
-                    comment.as_deref(),
-                    upper,
-                ));
-            }
+                ..
+            } if lbl.has_colon => line::format_code_label(lbl, comment.as_deref()),
             Line::Statement {
                 label: None,
                 body: Some(b),
                 comment,
             } if b.is_section_level() => {
-                block::flush_block(
-                    &mut output,
-                    &mut current_block,
-                    code_mnemonic_width,
-                    code_comment_col,
-                    upper,
-                );
-                output.push_str(&line::format_section_directive(
-                    b,
-                    comment.as_deref(),
-                    upper,
-                ));
+                line::format_section_directive(b, comment.as_deref(), upper)
             }
             _ => {
                 current_block.push(ln);
+                continue;
             }
-        }
+        };
+        block::flush_block(
+            &mut output,
+            &mut current_block,
+            code_mnemonic_width,
+            code_comment_col,
+            upper,
+        );
+        output.push_str(&printed);
     }
     block::flush_block(
         &mut output,
