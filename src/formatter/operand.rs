@@ -1,4 +1,5 @@
 use super::util::rtrim;
+use crate::parser::{brace_len, expansion_len, string_len};
 
 const REGISTERS: &[&str] = &[
     "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp", "r8", "r9", "r10", "r11", "r12", "r13",
@@ -24,112 +25,124 @@ pub(super) fn format_operands(operands: &[String], upper: bool) -> String {
         .map(|op| format_operand(op, upper))
         .collect::<Vec<_>>()
         .join(", ")
+        .trim_end()
+        .to_string()
 }
 
 fn format_operand(s: &str, upper: bool) -> String {
     let s = s.trim();
-    let s_lower = s.to_lowercase();
-    for prefix in SIZE_PREFIXES {
-        if s_lower.starts_with(prefix) {
-            let rest = s[prefix.len()..].trim_start();
-            let prefix_cased = if upper {
-                prefix.to_uppercase()
-            } else {
-                prefix.to_string()
-            };
-            return format!("{} {}", prefix_cased, format_operand_inner(rest, upper));
-        }
+    let end = s.find(|c| !is_word_char(c) && c != '%').unwrap_or(s.len());
+    let (first, rest) = s.split_at(end);
+    if SIZE_PREFIXES.contains(&first.to_ascii_lowercase().as_str()) && !rest.is_empty() {
+        return format!(
+            "{} {}",
+            format_token(first, upper),
+            format_operand(rest, upper)
+        );
     }
     format_operand_inner(s, upper)
 }
 
 fn format_operand_inner(s: &str, upper: bool) -> String {
-    let s = s.trim();
     if s.starts_with('[') && s.ends_with(']') {
-        return format!("[{}]", format_mem_expr(&s[1..s.len() - 1], upper));
+        return format!("[{}]", format_expr(&s[1..s.len() - 1], upper));
     }
     let has_operator = s.chars().any(|c| matches!(c, '+' | '-' | '*' | '/'));
     if has_operator {
-        format_mem_expr(s, upper)
+        format_expr(s, upper)
     } else {
         format_token(s, upper)
     }
 }
 
-fn consume_string_literal<I>(chars: &mut std::iter::Peekable<I>, result: &mut String, quote: char)
-where
-    I: Iterator<Item = (usize, char)>,
-{
-    while let Some((_, nc)) = chars.next() {
-        result.push(nc);
-        if nc == quote {
-            break;
-        }
-        if nc == '\\'
-            && quote != '\''
-            && let Some((_, ec)) = chars.next()
-        {
-            result.push(ec);
-        }
-    }
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '@' | '?' | '#' | '~')
 }
 
-fn format_mem_expr(s: &str, upper: bool) -> String {
+/// The length of the name or number at the start of `s`. The sign in a
+/// floating-point exponent, as in `1.5e+10`, is part of the number.
+fn word_len(s: &str) -> usize {
+    let run = |s: &str| s.find(|c| !is_word_char(c)).unwrap_or(s.len());
+    let mut end = run(s);
+    let word = s[..end].to_ascii_lowercase();
+    let digits = word.trim_start_matches('$');
+    let is_number = digits.starts_with(|c: char| c.is_ascii_digit());
+    let is_hex = word.contains(['$', 'x', 'h']);
+    let has_exponent = (word.ends_with('e') && !is_hex) || word.ends_with('p');
+    if is_number && has_exponent && s[end..].starts_with(['+', '-']) {
+        end += 1;
+        end += run(&s[end..]);
+    }
+    end
+}
+
+/// The length of the name at the start of `s`, of which `len` is known. A name
+/// can have expansions in it: `fs%{1}` is one name, and not the register.
+fn pasted_len(s: &str, mut len: usize) -> usize {
+    while let Some(more) = expansion_len(&s[len..]) {
+        len += more;
+        len += s[len..].find(|c| !is_word_char(c)).unwrap_or(s.len() - len);
+    }
+    len
+}
+
+/// Puts one space around each binary operator, and keeps the other spaces of
+/// the source as one space each, because some of them matter: `x % 1` is a
+/// remainder, and `x %1` holds a macro parameter.
+fn format_expr(s: &str, upper: bool) -> String {
     let mut result = String::new();
-    let mut chars = s.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '"' | '\'' | '`' => {
-                result.push(c);
-                consume_string_literal(&mut chars, &mut result, c);
-            }
-            ' ' | '\t' => {}
-            '+' | '*' | '/' => {
-                rtrim(&mut result);
-                result.push(' ');
-                result.push(c);
-                result.push(' ');
-            }
-            '-' => {
-                let last = result.trim_end().chars().last();
-                let is_binary = matches!(
-                    last,
-                    Some(lc) if lc.is_alphanumeric() || matches!(lc, '_' | '$' | ')' | ']' | '\'' | '"')
-                );
-                rtrim(&mut result);
-                if is_binary {
-                    result.push_str(" - ");
-                } else {
-                    result.push('-');
-                }
-            }
-            _ if c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '@') => {
-                // Preserve space between adjacent word tokens (e.g. `rel msg`)
-                if result
-                    .chars()
-                    .last()
-                    .is_some_and(|lc| lc.is_alphanumeric() || matches!(lc, '_' | '$' | '.' | '@'))
-                {
-                    result.push(' ');
-                }
-                let start = i;
-                let mut end = i + c.len_utf8();
-                while let Some(&(j, nc)) = chars.peek() {
-                    if nc.is_alphanumeric() || matches!(nc, '_' | '$' | '.' | '@') {
-                        end = j + nc.len_utf8();
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                result.push_str(&format_token(&s[start..end], upper));
-            }
-            _ => {
-                result.push(c);
-            }
+    let mut rest = s.trim();
+    let mut gap = false;
+    while let Some(c) = rest.chars().next() {
+        if c.is_whitespace() {
+            gap = true;
+            rest = rest.trim_start();
+            continue;
+        }
+        let last = result.trim_end().chars().last();
+        let after_value = last
+            .is_some_and(|lc| is_word_char(lc) || matches!(lc, ')' | ']' | '}' | '\'' | '"' | '`'));
+        let is_operator = match c {
+            '+' | '-' => after_value,
+            '*' | '/' => true,
+            _ => false,
+        };
+        if is_operator {
+            let len = if rest.starts_with("//") { 2 } else { 1 };
+            rtrim(&mut result);
+            result.push_str(&format!(" {} ", &rest[..len]));
+            rest = rest[len..].trim_start();
+            gap = false;
+            continue;
+        }
+        let opens = matches!(last, None | Some('[' | '('));
+        let closes = matches!(c, ']' | ')' | ',');
+        if gap && !opens && !closes && !result.ends_with(' ') {
+            result.push(' ');
+        }
+        gap = false;
+        let len = match c {
+            '%' if expansion_len(rest).is_some() => pasted_len(rest, 0),
+            '"' | '\'' | '`' => string_len(rest),
+            // A decorator such as `{rn-sae}`, or a macro's grouped argument.
+            '{' => brace_len(rest),
+            // `%+` and `%-1` in a macro, which the sign belongs to.
+            '%' if rest[1..].starts_with(['+', '-']) => 2,
+            _ if is_word_char(c) => pasted_len(rest, word_len(rest)),
+            _ => c.len_utf8(),
+        };
+        let (token, after) = rest.split_at(len);
+        if is_word_char(c) {
+            result.push_str(&format_token(token, upper));
+        } else {
+            result.push_str(token);
+        }
+        rest = after;
+        if matches!(c, '+' | '-') {
+            rest = rest.trim_start();
         }
     }
-    result.trim_end().to_string()
+    result.trim().to_string()
 }
 
 fn format_token(s: &str, upper: bool) -> String {
@@ -331,5 +344,54 @@ mod tests {
     #[test]
     fn operands_string_with_uppercase_not_changed() {
         assert_eq!(format_operands(&ops(&["\"HELLO\""]), false), "\"HELLO\"");
+    }
+
+    // --- expressions ---
+
+    fn check(input: &str, expected: &str) {
+        assert_eq!(format_operands(&ops(&[input]), false), expected);
+        assert_eq!(format_operands(&ops(&[expected]), false), expected);
+    }
+
+    #[test]
+    fn operands_size_prefix_is_a_whole_word() {
+        check("near_f", "near_f");
+        check("byte_count", "byte_count");
+        check("byte[RAX]", "byte [rax]");
+        check("word", "word");
+        check("word-1", "word -1");
+    }
+
+    #[test]
+    fn operands_signed_operators_stay_whole() {
+        check("7//2", "7 // 2");
+        check("-7 %% 2", "-7 %% 2");
+        check("7 %% -2", "7 %% -2");
+        check("7 * -2", "7 * -2");
+    }
+
+    #[test]
+    fn operands_spaces_around_percent_are_kept() {
+        // NASM reads `x %1` as a macro parameter, and `x % 1` as a remainder.
+        check("x % 1+2", "x % 1 + 2");
+        check("x-%1", "x - %1");
+        check("a%+b", "a%+b");
+    }
+
+    #[test]
+    fn operands_exponents_stay_whole() {
+        check("1.5e+1", "1.5e+1");
+        check("-1E-10", "-1E-10");
+        check("0x1.8p-3", "0x1.8p-3");
+        check("$1.0p+1", "$1.0p+1");
+        // These are hexadecimal integers, so the sign is an operator.
+        check("0x1e+5", "0x1e + 5");
+        check("1eh-5", "1eh - 5");
+    }
+
+    #[test]
+    fn operands_backslash_escapes_only_in_backquotes() {
+        check(r#"("\")+"a-b""#, r#"("\") + "a-b""#);
+        check(r"`\`-`+1", r"`\`-` + 1");
     }
 }

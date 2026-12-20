@@ -9,6 +9,13 @@ pub(super) fn rtrim(s: &mut String) {
     s.truncate(s.trim_end_matches(' ').len());
 }
 
+/// Pads `s` with spaces to `width` columns. `format!` panics when the width is
+/// over 65,535.
+pub(super) fn pad(s: &str, width: usize) -> String {
+    let padding = width.saturating_sub(s.chars().count());
+    format!("{s}{}", " ".repeat(padding))
+}
+
 pub(super) fn spacing(current_col: usize, target_col: usize) -> String {
     if target_col > current_col {
         " ".repeat(target_col - current_col)
@@ -26,7 +33,8 @@ pub(super) fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
     for word in text.split_whitespace() {
         if current.is_empty() {
             current = word.to_string();
-        } else if current.len() + 1 + word.len() <= max_width {
+        } else if current.len() + 1 + word.len() <= max_width || current.ends_with('\\') {
+            // A `\` at the end of a line would join it to the next.
             current.push(' ');
             current.push_str(word);
         } else {

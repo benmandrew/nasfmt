@@ -1,6 +1,6 @@
 use super::comment::inline_comment;
 use super::operand::format_operands;
-use super::util::{INDENT, MAX_WIDTH, round_up_4, spacing, wrap_words};
+use super::util::{INDENT, MAX_WIDTH, pad, spacing, wrap_words};
 use crate::ast::{Body, Label};
 
 pub(super) fn format_instr_line(
@@ -9,19 +9,11 @@ pub(super) fn format_instr_line(
     operands: Option<&str>,
     comment: Option<&str>,
     comment_col: usize,
-    upper: bool,
 ) -> String {
     let indent = " ".repeat(INDENT);
-    let mnemonic_cased = if upper {
-        mnemonic.to_uppercase()
-    } else {
-        mnemonic.to_string()
-    };
     let content = match operands {
-        Some(ops) if !ops.is_empty() => {
-            format!("{mnemonic_cased:<mnemonic_width$}{ops}")
-        }
-        _ => mnemonic_cased,
+        Some(ops) if !ops.is_empty() => pad(mnemonic, mnemonic_width) + ops,
+        _ => mnemonic.to_string(),
     };
     let content_col = INDENT + content.len();
     match comment {
@@ -39,78 +31,29 @@ pub(super) fn format_instr_line(
     }
 }
 
-pub(super) fn format_code_label(
-    label: &Label,
-    body: Option<&Body>,
-    comment: Option<&str>,
-    upper: bool,
-) -> String {
-    let label_str = format!("{}:", label.name);
-    let mut out = String::new();
-    match (body, comment) {
-        (None, None) => {
-            out.push_str(&label_str);
-            out.push('\n');
-        }
-        (None, Some(c)) => {
-            let cc = label_str.len() + 4;
-            out.push_str(&label_str);
-            out.push_str(&spacing(label_str.len(), cc));
-            out.push_str(&inline_comment(c, cc));
-            out.push('\n');
-        }
-        (Some(b), comment) => {
-            out.push_str(&label_str);
-            out.push('\n');
-            let ops = if b.operands.is_empty() {
-                None
-            } else {
-                Some(format_operands(&b.operands, upper))
-            };
-            let mw = round_up_4(b.mnemonic.len() + 1);
-            let cc = if comment.is_some() {
-                INDENT + mw + ops.as_deref().map_or(0, |s| s.len()) + 4
-            } else {
-                0
-            };
-            out.push_str(&format_instr_line(
-                &b.mnemonic,
-                mw,
-                ops.as_deref(),
-                comment,
-                cc,
-                upper,
-            ));
-        }
-    }
-    out
+pub(super) fn format_code_label(label: &Label, comment: Option<&str>) -> String {
+    format_at_margin(format!("{}:", label.name), comment)
 }
 
 pub(super) fn format_section_directive(body: &Body, comment: Option<&str>, upper: bool) -> String {
-    let mnemonic_cased = if upper {
-        body.mnemonic.to_uppercase()
-    } else {
-        body.mnemonic.clone()
-    };
-    let content = if body.operands.is_empty() {
-        mnemonic_cased
-    } else {
-        format!(
-            "{} {}",
-            mnemonic_cased,
-            format_operands(&body.operands, upper)
-        )
-    };
+    let mut content = body.cased_mnemonic(upper);
+    if !body.operands.is_empty() {
+        content.push(' ');
+        if body.has_raw_operands() {
+            content.push_str(body.operands.join(", ").trim_end());
+        } else {
+            content.push_str(&format_operands(&body.operands, upper));
+        }
+    }
+    format_at_margin(content, comment)
+}
+
+fn format_at_margin(content: String, comment: Option<&str>) -> String {
     match comment {
         None => format!("{content}\n"),
         Some(c) => {
             let cc = content.len() + 4;
-            format!(
-                "{}{}{}\n",
-                content,
-                spacing(content.len(), cc),
-                inline_comment(c, cc)
-            )
+            format!("{content}    {}\n", inline_comment(c, cc))
         }
     }
 }
@@ -140,6 +83,7 @@ mod tests {
         Body {
             mnemonic: mnemonic.to_string(),
             operands: operands.iter().map(|s| s.to_string()).collect(),
+            ..Body::default()
         }
     }
 
@@ -154,16 +98,13 @@ mod tests {
 
     #[test]
     fn instr_no_ops_no_comment() {
-        assert_eq!(
-            format_instr_line("ret", 8, None, None, 0, false),
-            "    ret\n"
-        );
+        assert_eq!(format_instr_line("ret", 8, None, None, 0), "    ret\n");
     }
 
     #[test]
     fn instr_with_ops() {
         assert_eq!(
-            format_instr_line("mov", 8, Some("rax, rbx"), None, 0, false),
+            format_instr_line("mov", 8, Some("rax, rbx"), None, 0),
             "    mov     rax, rbx\n"
         );
     }
@@ -171,30 +112,28 @@ mod tests {
     #[test]
     fn instr_mnemonic_padded_to_width() {
         assert_eq!(
-            format_instr_line("mov", 4, Some("rax"), None, 0, false),
+            format_instr_line("mov", 4, Some("rax"), None, 0),
             "    mov rax\n"
         );
     }
 
     #[test]
     fn instr_with_comment_at_col() {
-        let result = format_instr_line("ret", 4, None, Some("done"), 12, false);
+        let result = format_instr_line("ret", 4, None, Some("done"), 12);
         assert_eq!(result, "    ret     ; done\n");
     }
 
     #[test]
     fn instr_empty_ops_treated_as_no_ops() {
-        assert_eq!(
-            format_instr_line("ret", 4, Some(""), None, 0, false),
-            "    ret\n"
-        );
+        assert_eq!(format_instr_line("ret", 4, Some(""), None, 0), "    ret\n");
     }
 
     #[test]
-    fn instr_mnemonic_uppercased() {
+    fn instr_mnemonic_wider_than_format_allows() {
+        let long = "m".repeat(70_000);
         assert_eq!(
-            format_instr_line("mov", 8, Some("RAX, RBX"), None, 0, true),
-            "    MOV     RAX, RBX\n"
+            format_instr_line(&long, 70_004, Some("x"), None, 0),
+            format!("    {long}    x\n")
         );
     }
 
@@ -203,47 +142,14 @@ mod tests {
     #[test]
     fn code_label_bare() {
         let lbl = label("main");
-        assert_eq!(format_code_label(&lbl, None, None, false), "main:\n");
+        assert_eq!(format_code_label(&lbl, None), "main:\n");
     }
 
     #[test]
     fn code_label_with_comment_no_body() {
         let lbl = label("main");
-        let result = format_code_label(&lbl, None, Some("entry point"), false);
+        let result = format_code_label(&lbl, Some("entry point"));
         assert_eq!(result, "main:    ; entry point\n");
-    }
-
-    #[test]
-    fn code_label_with_body_no_comment() {
-        let lbl = label("init");
-        let b = body("mov", &["rax", "0"]);
-        let result = format_code_label(&lbl, Some(&b), None, false);
-        assert_eq!(result, "init:\n    mov rax, 0\n");
-    }
-
-    #[test]
-    fn code_label_with_body_and_comment() {
-        let lbl = label("start");
-        let b = body("xor", &["eax", "eax"]);
-        let result = format_code_label(&lbl, Some(&b), Some("zero eax"), false);
-        assert!(result.starts_with("start:\n"));
-        assert!(result.contains("; zero eax"));
-    }
-
-    #[test]
-    fn code_label_body_no_operands() {
-        let lbl = label("end");
-        let b = body("ret", &[]);
-        let result = format_code_label(&lbl, Some(&b), None, false);
-        assert_eq!(result, "end:\n    ret\n");
-    }
-
-    #[test]
-    fn code_label_with_body_uppercased() {
-        let lbl = label("init");
-        let b = body("mov", &["rax", "0"]);
-        let result = format_code_label(&lbl, Some(&b), None, true);
-        assert_eq!(result, "init:\n    MOV RAX, 0\n");
     }
 
     // --- format_section_directive ---
@@ -286,6 +192,24 @@ mod tests {
     fn section_directive_uppercased() {
         let b = body("section", &[".text"]);
         assert_eq!(format_section_directive(&b, None, true), "SECTION .text\n");
+    }
+
+    #[test]
+    fn section_directive_keeps_names() {
+        let b = body("section", &[".note.GNU-stack noalloc"]);
+        assert_eq!(
+            format_section_directive(&b, None, false),
+            "section .note.GNU-stack noalloc\n"
+        );
+    }
+
+    #[test]
+    fn section_directive_spaces_expressions() {
+        let b = body("org", &["0x7c00+512"]);
+        assert_eq!(
+            format_section_directive(&b, None, false),
+            "org 0x7c00 + 512\n"
+        );
     }
 
     // --- format_standalone_comment ---

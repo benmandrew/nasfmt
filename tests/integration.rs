@@ -505,3 +505,145 @@ fn test_upper_default_is_lower() {
     // Without --upper, output must be lowercase
     assert_eq!(format_string("    MOV RAX, RBX\n"), "    mov rax, rbx\n");
 }
+
+// ─── bugs found by fuzzing ─────────────────────────────────────────────────
+
+/// Checks the output, and that formatting it again changes nothing.
+fn check(input: &str, expected: &str) {
+    assert_eq!(format_string(input), expected);
+    assert_eq!(format_string(expected), expected, "not idempotent");
+}
+
+#[test]
+fn test_indented_label_keeps_its_case() {
+    check("    MyLoop:\n    jmp MyLoop\n", "MyLoop:\n    jmp MyLoop\n");
+    check("MyLoop :\n    ret\n", "MyLoop:\n    ret\n");
+}
+
+#[test]
+fn test_unknown_words_keep_their_case() {
+    // A label without a colon looks like a macro call. Neither may change.
+    check("    MyLabel\n    RET\n", "    MyLabel\n    ret\n");
+    assert_eq!(
+        format_string_upper("    MyMacro rax\n    ret\n"),
+        "    MyMacro RAX\n    RET\n"
+    );
+}
+
+#[test]
+fn test_operand_glued_to_mnemonic() {
+    check("    push[MyVar]\n", "    push    [MyVar]\n");
+    check("    Msg db-1\n", "    Msg db  -1\n");
+    check("    DB\"A  b\"\n", "    db  \"A  b\"\n");
+}
+
+#[test]
+fn test_line_that_is_not_a_statement() {
+    check("s:,\n", "s:\n    ,\n");
+}
+
+#[test]
+fn test_macro_parameter_in_mnemonic() {
+    check("    j%-1 .Skip\n", "    j%-1    .Skip\n");
+}
+
+#[test]
+fn test_backslash_is_not_an_escape_in_double_quotes() {
+    check(
+        "    db \"\\\", \"a-b\" ; path\n",
+        "    db  \"\\\", \"a-b\"    ; path\n",
+    );
+    check("    db `\\``, 'a-b'\n", "    db  `\\``, 'a-b'\n");
+}
+
+#[test]
+fn test_section_name_with_dash() {
+    check("section .note.GNU-stack\n", "section .note.GNU-stack\n");
+    check("[SECTION .note.GNU-stack]\n", "[section .note.GNU-stack]\n");
+    check("[warning -orphan-labels]\n", "[warning -orphan-labels]\n");
+}
+
+#[test]
+fn test_instruction_in_column_0() {
+    check("ret\nx\n", "    ret\n    x\n");
+    check("MOV rax, 1\n", "    mov rax, 1\n");
+}
+
+#[test]
+fn test_label_with_instruction_joins_the_file_widths() {
+    check(
+        "a: cmovge eax, eax\n    mov eax, 1\n",
+        "a:\n    cmovge  eax, eax\n    mov     eax, 1\n",
+    );
+}
+
+#[test]
+fn test_equ_stays_with_its_label() {
+    // NASM refuses an `equ` whose label is on the line above.
+    check("Size: equ 5\n", "    Size:   equ 5\n");
+}
+
+#[test]
+fn test_wrapped_comment_does_not_split_a_data_block() {
+    let input = "    msg db 1 ; aaaaaaaaa bbbbbbbbb ccccccccc ddddddddd eeeeeeeee fffffffff ggggggggg\n    times 1 db 0\n";
+    let once = format_string(input);
+    assert_eq!(once.lines().count(), 3, "the comment must wrap: {once}");
+    assert_eq!(format_string(&once), once);
+}
+
+#[test]
+fn test_directive_before_a_word_like_a_data_directive() {
+    check("    struc rest\n", "struc rest\n");
+}
+
+#[test]
+fn test_very_long_mnemonic() {
+    let once = format_string(&format!("    {} x\n", "m".repeat(70_000)));
+    assert!(once == format_string(&once), "not idempotent");
+}
+
+#[test]
+fn test_expansions_stay_inside_their_name() {
+    check("Foo%[I]: db 1\n", "Foo%[I]:\n    db  1\n");
+    check(" Foo%[I] equ 5\n", "    Foo%[I] equ 5\n");
+    check(" j%[cc] Start\n", "    j%[cc]  Start\n");
+    check("j%[a%[b]c] x\n", "    j%[a%[b]c]  x\n");
+    check(" mov eax, x%[A-B]\n", "    mov eax, x%[A-B]\n");
+    check(" mov eax, -AL%[x]Bl\n", "    mov eax, -AL%[x]Bl\n");
+}
+
+#[test]
+fn test_braces_are_one_token() {
+    check(
+        " vaddps zmm1{k1}{z}, zmm2, zmm3, {rn-sae}\n",
+        "    vaddps  zmm1{k1}{z}, zmm2, zmm3, {rn-sae}\n",
+    );
+    check(" T {a-b, \"}\"}, c-d\n", "    T   {a-b, \"}\"}, c - d\n");
+    check(" T {],},\n", "    T   {],},\n");
+}
+
+#[test]
+fn test_continued_lines_are_left_alone() {
+    let source = " mov  eax, \\\n[MyVar]\n";
+    check(source, source);
+    let comment = " ret ; a \\\nstill a comment\n";
+    check(comment, comment);
+}
+
+/// Trimming the space would join the lines, and make `ret` a comment.
+#[test]
+fn test_a_backslash_before_a_space_joins_nothing() {
+    check(" nop ; C:\\ \n  ret\n", " nop ; C:\\ \n    ret\n");
+}
+
+#[test]
+fn test_empty_macro_arguments_are_kept() {
+    check(" T 1,,\n", "    T   1, ,\n");
+    check(" T 1,,2\n", "    T   1, , 2\n");
+}
+
+#[test]
+fn test_a_macro_named_like_an_instruction_keeps_its_case() {
+    let source = "%macro AddB 2\n%endmacro\n    AddB    al, bl\n";
+    check(source, source);
+}

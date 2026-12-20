@@ -5,6 +5,7 @@ use std::process;
 
 mod ast;
 mod formatter;
+mod keywords;
 mod parser;
 
 #[derive(Parser)]

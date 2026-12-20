@@ -1,46 +1,115 @@
-use crate::ast::{Body, Label, Line, SECTION_DIRECTIVES};
+use crate::ast::{Body, Label, Line, is_section_directive};
+use crate::keywords::is_keyword;
+use std::collections::HashSet;
 
 const DATA_DIRECTIVES: &[&str] = &[
     "db", "dw", "dd", "dq", "dt", "ddq", "do", "resb", "resw", "resd", "resq", "rest", "resdq",
-    "equ", "times", "incbin",
+    "equ", "times", "incbin", "dy", "dz", "reso", "resy", "resz",
+];
+
+/// Directives that define a macro, whose name follows.
+const MACRO_DIRECTIVES: &[&str] = &[
+    "macro",
+    "imacro",
+    "rmacro",
+    "irmacro",
+    "define",
+    "idefine",
+    "xdefine",
+    "ixdefine",
+    "assign",
+    "iassign",
+    "defstr",
+    "idefstr",
+    "deftok",
+    "ideftok",
+    "defalias",
+    "idefalias",
 ];
 
 pub fn parse(source: &str) -> Vec<Line> {
-    source.lines().map(parse_line).collect()
+    let mut lines = vec![];
+    let mut source_lines = source.lines();
+    while let Some(line) = source_lines.next() {
+        if line.trim_end().ends_with('\\') {
+            lines.push(Line::Verbatim(read_continued(line, &mut source_lines)));
+        } else {
+            parse_line(line, &mut lines);
+        }
+    }
+    keep_macro_case(source, &mut lines);
+    lines
+}
+
+/// Reads a line that ends in `\`, with the lines it continues on. NASM joins
+/// them before it looks for strings and comments, so they are left alone. A
+/// `\` with a space after it joins nothing, and trimming it would.
+fn read_continued<'a>(first: &str, rest: &mut impl Iterator<Item = &'a str>) -> String {
+    let mut text = first.to_string();
+    while text.ends_with('\\') {
+        let Some(next) = rest.next() else { break };
+        text.push('\n');
+        text.push_str(next);
+    }
+    text
+}
+
+/// Gives a call to a macro of the file its own case back, if the macro has the
+/// name of an instruction.
+fn keep_macro_case(source: &str, lines: &mut [Line]) {
+    let names: HashSet<String> = source.lines().filter_map(macro_name).collect();
+    if names.is_empty() {
+        return;
+    }
+    for line in lines {
+        if let Line::Statement { body: Some(b), .. } = line
+            && names.contains(&b.mnemonic.to_ascii_lowercase())
+        {
+            b.mnemonic.clone_from(&b.source_mnemonic);
+            b.is_macro = true;
+        }
+    }
+}
+
+/// The name, in lower case, that a preprocessor line gives to a macro.
+fn macro_name(line: &str) -> Option<String> {
+    let (directive, rest) = line
+        .trim_start()
+        .strip_prefix('%')?
+        .split_once(char::is_whitespace)?;
+    let is_definition = MACRO_DIRECTIVES.contains(&directive.to_ascii_lowercase().as_str());
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(rest.len());
+    (is_definition && end > 0).then(|| rest[..end].to_ascii_lowercase())
 }
 
 fn find_comment_start(s: &str) -> Option<usize> {
-    let mut chars = s.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '"' | '\'' | '`' => {
-                let q = c;
-                while let Some((_, nc)) = chars.next() {
-                    if nc == q {
-                        break;
-                    }
-                    if nc == '\\' && q != '\'' {
-                        chars.next();
-                    }
-                }
-            }
-            ';' => return Some(i),
-            _ => {}
-        }
+    let mut at = 0;
+    while let Some(c) = s[at..].chars().next() {
+        at += match c {
+            ';' => return Some(at),
+            '"' | '\'' | '`' => string_len(&s[at..]),
+            _ => c.len_utf8(),
+        };
     }
     None
 }
 
-fn parse_line(line: &str) -> Line {
+/// Parses one line of source. `label: instruction` gives two lines, since that
+/// is how it is printed.
+fn parse_line(line: &str, lines: &mut Vec<Line>) {
     let trimmed_end = line.trim_end();
     if trimmed_end.is_empty() {
-        return Line::Blank;
+        lines.push(Line::Blank);
+        return;
     }
-    let trimmed = trimmed_end.trim_start();
-    if trimmed.starts_with('%') {
-        return Line::Preprocessor(trimmed_end.to_string());
+    if trimmed_end.trim_start().starts_with('%') {
+        lines.push(Line::Preprocessor(trimmed_end.to_string()));
+        return;
     }
-    let (code_raw, comment) = match find_comment_start(trimmed_end) {
+    let (code, comment) = match find_comment_start(trimmed_end) {
         Some(pos) => {
             let raw = &trimmed_end[pos + 1..];
             let text = raw.strip_prefix(' ').unwrap_or(raw).to_string();
@@ -48,143 +117,238 @@ fn parse_line(line: &str) -> Line {
         }
         None => (trimmed_end, None),
     };
-    let code = code_raw.trim_end();
-    if code.trim().is_empty() {
-        let indent = code_raw.len();
-        return match comment {
-            Some(text) => Line::CommentOnly { indent, text },
-            None => Line::Blank, // bare `;` with no text handled via empty CommentOnly below
-        };
+    if let (true, Some(text)) = (code.trim().is_empty(), &comment) {
+        lines.push(Line::CommentOnly {
+            indent: code.len(),
+            text: text.clone(),
+        });
+        return;
     }
-    let starts_indented = line.starts_with(|c: char| c.is_whitespace());
-    parse_statement(code.trim(), starts_indented, comment)
-}
-
-fn parse_statement(code: &str, starts_indented: bool, comment: Option<String>) -> Line {
-    let (first, rest) = split_first_token(code);
-    let first_lower = first.to_lowercase();
-    if starts_indented {
-        // Indented data definitions: `    label db ...` / `    label equ ...`
-        // Detect by checking if second token is a known data directive.
-        let rest_trimmed = rest.trim_start();
-        let (second, _) = split_first_token(rest_trimmed);
-        if DATA_DIRECTIVES.contains(&second.to_lowercase().as_str()) {
-            return Line::Statement {
+    let mut code = code.trim();
+    while let Some((name, rest)) = split_colon_label(code) {
+        if starts_with_equ(rest) {
+            // NASM needs the label and its `equ` on one line.
+            lines.push(Line::Statement {
                 label: Some(Label {
-                    name: first.to_string(),
+                    name: format!("{name}:"),
                     has_colon: false,
                 }),
-                body: optional_body(rest_trimmed),
+                body: Some(parse_body(rest)),
                 comment,
-            };
+            });
+            return;
         }
-        return Line::Statement {
-            label: None,
-            body: Some(make_body(first, rest)),
-            comment,
-        };
+        let label = Some(Label {
+            name: name.to_string(),
+            has_colon: true,
+        });
+        if rest.is_empty() {
+            lines.push(Line::Statement {
+                label,
+                body: None,
+                comment,
+            });
+            return;
+        }
+        lines.push(Line::Statement {
+            label,
+            body: None,
+            comment: None,
+        });
+        code = rest;
     }
-    if SECTION_DIRECTIVES.contains(&first_lower.as_str()) {
-        return Line::Statement {
-            label: None,
-            body: Some(make_body(first, rest)),
-            comment,
-        };
-    }
-    if let Some(name) = first.strip_suffix(':') {
+    lines.push(parse_statement(code, comment));
+}
+
+/// Splits `name: rest`. Like NASM, this ignores the indentation and allows
+/// spaces before the colon.
+fn split_colon_label(code: &str) -> Option<(&str, &str)> {
+    let (name, rest) = split_first_word(code);
+    let rest = rest.trim_start().strip_prefix(':')?;
+    (!name.is_empty()).then(|| (name, rest.trim()))
+}
+
+fn starts_with_equ(code: &str) -> bool {
+    split_first_word(code).0.eq_ignore_ascii_case("equ")
+}
+
+fn is_data_directive(word: &str) -> bool {
+    DATA_DIRECTIVES.contains(&word.to_ascii_lowercase().as_str())
+}
+
+/// Parses a statement that has no colon label. The indentation plays no part,
+/// as in NASM: only the words say what the statement is.
+fn parse_statement(code: &str, comment: Option<String>) -> Line {
+    let (first, rest) = split_first_word(code);
+    // Data definitions: `label db ...` / `label equ ...`. A keyword cannot be
+    // a label, so `times 4 db 0` and `call do` are not definitions.
+    let is_symbol = !first.is_empty() && !is_keyword(first) && !is_section_directive(first);
+    if is_symbol && is_data_directive(split_first_word(rest.trim_start()).0) {
         return Line::Statement {
             label: Some(Label {
-                name: name.to_string(),
-                has_colon: true,
+                name: first.to_string(),
+                has_colon: false,
             }),
-            body: optional_body(rest),
+            body: Some(parse_body(rest.trim())),
             comment,
         };
     }
     Line::Statement {
-        label: Some(Label {
-            name: first.to_string(),
-            has_colon: false,
-        }),
-        body: optional_body(rest),
+        label: None,
+        body: Some(parse_body(code)),
         comment,
     }
 }
 
-fn split_first_token(s: &str) -> (&str, &str) {
-    let end = s.find(|c: char| c.is_whitespace()).unwrap_or(s.len());
+/// The length of the `%[name]` or `%{1}` at the start of `s`, which is part of
+/// the word it stands in.
+pub fn expansion_len(s: &str) -> Option<usize> {
+    let (open, close) = match s.get(..2)? {
+        "%[" => ('[', ']'),
+        "%{" => ('{', '}'),
+        _ => return None,
+    };
+    let mut depth = 0;
+    for (at, c) in s.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at + 1);
+            }
+        }
+    }
+    None
+}
+
+/// Splits the word that starts a statement from its operands, which need no
+/// space between: `push[rax]`, `db"text"`, `db-1`.
+fn split_first_word(s: &str) -> (&str, &str) {
+    let mut end = 0;
+    while let Some(c) = s[end..].chars().next() {
+        if let Some(len) = expansion_len(&s[end..]) {
+            end += len;
+        } else if c.is_whitespace() || matches!(c, ':' | '[' | '(' | '"' | '\'' | '`' | ',') {
+            break;
+        } else {
+            end += c.len_utf8();
+        }
+    }
+    // An operator ends a keyword, but not a word of the user's. In a macro,
+    // `%` belongs to the word: `j%-1` is a mnemonic.
+    let is_operator = |c: char| !c.is_alphanumeric() && !"_.$@?#~%".contains(c);
+    let end = match s[..end].find(is_operator) {
+        Some(op) if is_keyword(&s[..op]) => op,
+        _ => end,
+    };
     (&s[..end], &s[end..])
 }
 
-fn make_body(first: &str, rest: &str) -> Body {
-    let mnemonic = first.to_lowercase();
-    let operands = if rest.trim().is_empty() {
-        vec![]
-    } else {
-        split_operands(rest.trim())
-    };
-    Body { mnemonic, operands }
-}
-
-fn make_body_str(s: &str) -> Body {
-    let (first, rest) = split_first_token(s);
-    make_body(first, rest)
-}
-
-fn optional_body(rest: &str) -> Option<Body> {
-    let trimmed = rest.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(make_body_str(trimmed))
+fn parse_body(code: &str) -> Body {
+    // The primitive form of a directive, `[section .text]`, takes its operands
+    // as they are.
+    if let Some(inner) = code.strip_prefix('[') {
+        let inner = inner.trim_start();
+        let end = inner
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(inner.len());
+        let (name, rest) = inner.split_at(end);
+        let name = format!("[{}", name.to_ascii_lowercase());
+        return match rest.strip_prefix(|c: char| c.is_whitespace()) {
+            Some(rest) => Body {
+                mnemonic: name,
+                operands: vec![rest.trim().to_string()],
+                ..Body::default()
+            },
+            None => Body {
+                mnemonic: name + rest,
+                ..Body::default()
+            },
+        };
     }
+    let (first, rest) = split_first_word(code);
+    if first.is_empty() {
+        // Not a statement, so leave it alone.
+        return Body {
+            mnemonic: code.to_string(),
+            ..Body::default()
+        };
+    }
+    let mnemonic = if is_keyword(first) || is_section_directive(first) {
+        first.to_ascii_lowercase()
+    } else {
+        first.to_string()
+    };
+    Body {
+        mnemonic,
+        source_mnemonic: first.to_string(),
+        operands: split_operands(rest.trim()),
+        is_macro: false,
+    }
+}
+
+/// The length of the string literal at the start of `s`. Only a backquoted
+/// string has escapes.
+pub fn string_len(s: &str) -> usize {
+    let mut chars = s.char_indices();
+    let quote = chars.next().map(|(_, c)| c);
+    while let Some((i, c)) = chars.next() {
+        if Some(c) == quote {
+            return i + c.len_utf8();
+        }
+        if c == '\\' && quote == Some('`') {
+            chars.next();
+        }
+    }
+    s.len()
+}
+
+/// The length of the `{...}` at the start of `s`, which is one token.
+pub fn brace_len(s: &str) -> usize {
+    let mut depth = 0;
+    let mut at = 0;
+    while let Some(c) = s[at..].chars().next() {
+        at += match c {
+            '"' | '\'' | '`' => string_len(&s[at..]),
+            _ => c.len_utf8(),
+        };
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 1 => return at,
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    1
 }
 
 fn split_operands(s: &str) -> Vec<String> {
     let mut operands = vec![];
-    let mut current = String::new();
+    let mut start = 0;
     let mut depth = 0usize;
-    let mut in_string = false;
-    let mut string_char = '"';
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_string {
-            current.push(c);
-            if c == string_char {
-                in_string = false;
-            } else if c == '\\'
-                && string_char != '\''
-                && let Some(&next) = chars.peek()
-            {
-                current.push(next);
-                chars.next();
+    let mut at = 0;
+    while let Some(c) = s[at..].chars().next() {
+        let rest = &s[at..];
+        match c {
+            ',' if depth == 0 => {
+                operands.push(s[start..at].trim().to_string());
+                start = at + 1;
             }
-        } else {
-            match c {
-                '"' | '\'' | '`' => {
-                    in_string = true;
-                    string_char = c;
-                    current.push(c);
-                }
-                '[' | '(' => {
-                    depth += 1;
-                    current.push(c);
-                }
-                ']' | ')' => {
-                    depth = depth.saturating_sub(1);
-                    current.push(c);
-                }
-                ',' if depth == 0 => {
-                    operands.push(current.trim().to_string());
-                    current = String::new();
-                }
-                _ => current.push(c),
-            }
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            _ => {}
         }
+        at += match c {
+            '"' | '\'' | '`' => string_len(rest),
+            '{' => brace_len(rest),
+            _ => c.len_utf8(),
+        };
     }
-    let last = current.trim().to_string();
-    if !last.is_empty() {
-        operands.push(last);
+    // An empty argument after a comma still counts in a macro call.
+    let last = s[start..].trim();
+    if !last.is_empty() || !operands.is_empty() {
+        operands.push(last.to_string());
     }
     operands
 }
@@ -236,26 +400,26 @@ mod tests {
         assert_eq!(find_comment_start(""), None);
     }
 
-    // --- split_first_token ---
+    // --- split_first_word ---
 
     #[test]
     fn split_first_two_words() {
-        assert_eq!(split_first_token("mov rax"), ("mov", " rax"));
+        assert_eq!(split_first_word("mov rax"), ("mov", " rax"));
     }
 
     #[test]
     fn split_first_single_word() {
-        assert_eq!(split_first_token("ret"), ("ret", ""));
+        assert_eq!(split_first_word("ret"), ("ret", ""));
     }
 
     #[test]
     fn split_first_empty() {
-        assert_eq!(split_first_token(""), ("", ""));
+        assert_eq!(split_first_word(""), ("", ""));
     }
 
     #[test]
     fn split_first_with_tab() {
-        assert_eq!(split_first_token("mov\trax"), ("mov", "\trax"));
+        assert_eq!(split_first_word("mov\trax"), ("mov", "\trax"));
     }
 
     // --- split_operands ---
@@ -312,6 +476,13 @@ mod tests {
     }
 
     // --- parse_line ---
+
+    fn parse_line(line: &str) -> Line {
+        let mut lines = vec![];
+        super::parse_line(line, &mut lines);
+        assert_eq!(lines.len(), 1, "{line:?}");
+        lines.remove(0)
+    }
 
     #[test]
     fn parse_blank_line() {
@@ -392,20 +563,27 @@ mod tests {
 
     #[test]
     fn parse_code_label_with_body() {
-        let result = parse_line("main: mov rax, 0");
-        if let Line::Statement {
-            label: Some(lbl),
-            body: Some(b),
-            comment: None,
-        } = result
-        {
-            assert_eq!(lbl.name, "main");
-            assert!(lbl.has_colon);
-            assert_eq!(b.mnemonic, "mov");
-            assert_eq!(b.operands, vec!["rax", "0"]);
-        } else {
-            panic!("expected Statement with label and body");
-        }
+        let lines = parse("main: mov rax, 0 ; zero");
+        let [
+            Line::Statement {
+                label: Some(lbl),
+                body: None,
+                comment: None,
+            },
+            Line::Statement {
+                label: None,
+                body: Some(b),
+                comment: Some(c),
+            },
+        ] = lines.as_slice()
+        else {
+            panic!("expected a label and an instruction, got {lines:?}");
+        };
+        assert_eq!(lbl.name, "main");
+        assert!(lbl.has_colon);
+        assert_eq!(b.mnemonic, "mov");
+        assert_eq!(b.operands, vec!["rax", "0"]);
+        assert_eq!(c, "zero");
     }
 
     #[test]
