@@ -72,7 +72,9 @@ fn compute_file_metrics(lines: &[Line]) -> FileMetrics {
                     let content = if b.operands.is_empty() {
                         INDENT + b.mnemonic.len()
                     } else {
-                        INDENT + code_mnemonic_width + format_operands(&b.operands, false).len()
+                        INDENT
+                            + code_mnemonic_width
+                            + format_operands(&b.operands, &b.macros, false).len()
                     };
                     Some(content)
                 }

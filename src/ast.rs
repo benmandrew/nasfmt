@@ -1,4 +1,6 @@
 use crate::keywords::is_keyword;
+use std::collections::HashSet;
+use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 pub enum Line {
@@ -29,8 +31,8 @@ pub struct Body {
     pub mnemonic: String,
     /// As in the source.
     pub source_mnemonic: String,
-    /// Whether the file defines a macro with this name.
-    pub is_macro: bool,
+    /// The macros that the file defines, in lower case.
+    pub macros: Rc<HashSet<String>>,
     pub operands: Vec<String>,
 }
 
@@ -73,7 +75,9 @@ impl Body {
         } else {
             is_section_directive(&self.mnemonic) || is_keyword(&self.mnemonic)
         };
-        if upper && known && !self.is_macro {
+        if self.macros.contains(&self.mnemonic.to_ascii_lowercase()) {
+            self.source_mnemonic.clone()
+        } else if upper && known {
             self.mnemonic.to_uppercase()
         } else {
             self.mnemonic.clone()

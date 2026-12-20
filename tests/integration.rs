@@ -643,6 +643,12 @@ fn test_empty_macro_arguments_are_kept() {
 }
 
 #[test]
+fn test_macros_named_like_keywords_keep_their_case_in_operands() {
+    let source = "%define ABS(x) ((x)*2)\n%define WORD 2\n    dd  ABS(5 - 1), WORD * 4\n";
+    check(source, source);
+}
+
+#[test]
 fn test_a_macro_named_like_an_instruction_keeps_its_case() {
     let source = "%macro AddB 2\n%endmacro\n    AddB    al, bl\n";
     check(source, source);

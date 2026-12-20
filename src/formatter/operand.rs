@@ -1,5 +1,6 @@
 use super::util::rtrim;
 use crate::parser::{brace_len, expansion_len, string_len};
+use std::collections::HashSet;
 
 const REGISTERS: &[&str] = &[
     "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp", "r8", "r9", "r10", "r11", "r12", "r13",
@@ -19,39 +20,64 @@ const SIZE_PREFIXES: &[&str] = &[
     "byte", "word", "dword", "qword", "tword", "oword", "yword", "zword", "short", "near", "far",
 ];
 
-pub(super) fn format_operands(operands: &[String], upper: bool) -> String {
+/// How the words of an operand are printed.
+#[derive(Clone, Copy)]
+struct Case<'a> {
+    upper: bool,
+    /// The macros that the file defines, in lower case.
+    macros: &'a HashSet<String>,
+}
+
+impl Case<'_> {
+    /// Whether `word`, with `rest` after it, can be the name of a macro. One
+    /// from an included file can have the name of a register, so any word with
+    /// arguments counts as a call.
+    fn may_be_macro(self, word: &str, rest: &str) -> bool {
+        rest.trim_start().starts_with('(') || self.macros.contains(&word.to_ascii_lowercase())
+    }
+}
+
+pub(super) fn format_operands(
+    operands: &[String],
+    macros: &HashSet<String>,
+    upper: bool,
+) -> String {
+    let case = Case { upper, macros };
     operands
         .iter()
-        .map(|op| format_operand(op, upper))
+        .map(|op| format_operand(op, case))
         .collect::<Vec<_>>()
         .join(", ")
         .trim_end()
         .to_string()
 }
 
-fn format_operand(s: &str, upper: bool) -> String {
+fn format_operand(s: &str, case: Case) -> String {
     let s = s.trim();
     let end = s.find(|c| !is_word_char(c) && c != '%').unwrap_or(s.len());
     let (first, rest) = s.split_at(end);
-    if SIZE_PREFIXES.contains(&first.to_ascii_lowercase().as_str()) && !rest.is_empty() {
+    if SIZE_PREFIXES.contains(&first.to_ascii_lowercase().as_str())
+        && !rest.is_empty()
+        && !case.macros.contains(&first.to_ascii_lowercase())
+    {
         return format!(
             "{} {}",
-            format_token(first, upper),
-            format_operand(rest, upper)
+            format_word(first, rest, case),
+            format_operand(rest, case)
         );
     }
-    format_operand_inner(s, upper)
+    format_operand_inner(s, case)
 }
 
-fn format_operand_inner(s: &str, upper: bool) -> String {
+fn format_operand_inner(s: &str, case: Case) -> String {
     if s.starts_with('[') && s.ends_with(']') {
-        return format!("[{}]", format_expr(&s[1..s.len() - 1], upper));
+        return format!("[{}]", format_expr(&s[1..s.len() - 1], case));
     }
     let has_operator = s.chars().any(|c| matches!(c, '+' | '-' | '*' | '/'));
     if has_operator {
-        format_expr(s, upper)
+        format_expr(s, case)
     } else {
-        format_token(s, upper)
+        format_word(s, "", case)
     }
 }
 
@@ -89,7 +115,7 @@ fn pasted_len(s: &str, mut len: usize) -> usize {
 /// Puts one space around each binary operator, and keeps the other spaces of
 /// the source as one space each, because some of them matter: `x % 1` is a
 /// remainder, and `x %1` holds a macro parameter.
-fn format_expr(s: &str, upper: bool) -> String {
+fn format_expr(s: &str, case: Case) -> String {
     let mut result = String::new();
     let mut rest = s.trim();
     let mut gap = false;
@@ -133,7 +159,7 @@ fn format_expr(s: &str, upper: bool) -> String {
         };
         let (token, after) = rest.split_at(len);
         if is_word_char(c) {
-            result.push_str(&format_token(token, upper));
+            result.push_str(&format_word(token, after, case));
         } else {
             result.push_str(token);
         }
@@ -143,6 +169,15 @@ fn format_expr(s: &str, upper: bool) -> String {
         }
     }
     result.trim().to_string()
+}
+
+/// Formats `word`, which has `rest` after it. The name of a macro keeps its case.
+fn format_word(word: &str, rest: &str, case: Case) -> String {
+    if case.may_be_macro(word, rest) {
+        word.to_string()
+    } else {
+        format_token(word, case.upper)
+    }
 }
 
 fn format_token(s: &str, upper: bool) -> String {
@@ -160,6 +195,10 @@ mod tests {
 
     fn ops(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn format_operands(operands: &[String], upper: bool) -> String {
+        super::format_operands(operands, &HashSet::new(), upper)
     }
 
     // --- format_token ---
@@ -387,6 +426,25 @@ mod tests {
         // These are hexadecimal integers, so the sign is an operator.
         check("0x1e+5", "0x1e + 5");
         check("1eh-5", "1eh - 5");
+    }
+
+    #[test]
+    fn operands_macro_calls_keep_their_case() {
+        check("ABS(5-1)", "ABS(5 - 1)");
+        check("ABS (5-1)", "ABS (5 - 1)");
+        check("[AX(2)+RBX]", "[AX(2) + rbx]");
+        check("BYTE(3)", "BYTE (3)");
+        assert_eq!(format_operands(&ops(&["abs(5-1)"]), true), "abs(5 - 1)");
+    }
+
+    #[test]
+    fn operands_macros_of_the_file_keep_their_case() {
+        let macros = HashSet::from(["word".to_string(), "ax".to_string()]);
+        let format = |s: &str, upper| super::format_operands(&ops(&[s]), &macros, upper);
+        assert_eq!(format("WORD*4", false), "WORD * 4");
+        assert_eq!(format("WORD(4)", false), "WORD(4)");
+        assert_eq!(format("AX", false), "AX");
+        assert_eq!(format("[ax+rbx]", true), "[ax + RBX]");
     }
 
     #[test]

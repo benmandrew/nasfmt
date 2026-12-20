@@ -1,6 +1,7 @@
 use crate::ast::{Body, Label, Line, is_section_directive};
 use crate::keywords::is_keyword;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 const DATA_DIRECTIVES: &[&str] = &[
     "db", "dw", "dd", "dq", "dt", "ddq", "do", "resb", "resw", "resd", "resq", "rest", "resdq",
@@ -37,7 +38,13 @@ pub fn parse(source: &str) -> Vec<Line> {
             parse_line(line, &mut lines);
         }
     }
-    keep_macro_case(source, &mut lines);
+    let macros: HashSet<String> = source.lines().filter_map(macro_name).collect();
+    let macros = Rc::new(macros);
+    for line in &mut lines {
+        if let Line::Statement { body: Some(b), .. } = line {
+            b.macros = Rc::clone(&macros);
+        }
+    }
     lines
 }
 
@@ -52,23 +59,6 @@ fn read_continued<'a>(first: &str, rest: &mut impl Iterator<Item = &'a str>) -> 
         text.push_str(next);
     }
     text
-}
-
-/// Gives a call to a macro of the file its own case back, if the macro has the
-/// name of an instruction.
-fn keep_macro_case(source: &str, lines: &mut [Line]) {
-    let names: HashSet<String> = source.lines().filter_map(macro_name).collect();
-    if names.is_empty() {
-        return;
-    }
-    for line in lines {
-        if let Line::Statement { body: Some(b), .. } = line
-            && names.contains(&b.mnemonic.to_ascii_lowercase())
-        {
-            b.mnemonic.clone_from(&b.source_mnemonic);
-            b.is_macro = true;
-        }
-    }
 }
 
 /// The name, in lower case, that a preprocessor line gives to a macro.
@@ -284,7 +274,7 @@ fn parse_body(code: &str) -> Body {
         mnemonic,
         source_mnemonic: first.to_string(),
         operands: split_operands(rest.trim()),
-        is_macro: false,
+        ..Body::default()
     }
 }
 
