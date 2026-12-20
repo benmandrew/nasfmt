@@ -47,7 +47,7 @@ $ nasfmt --check tests/resources/main.s
 
 ## What it does
 
-- Normalises mnemonics, registers, and size prefixes to lowercase (`MOV RAX` → `mov rax`), or uppercase if the `--upper` flag is passed. The name of a macro that the file defines keeps its case, as does any word that NASM does not know
+- Normalises mnemonics, registers, and size prefixes to lowercase (`MOV RAX` → `mov rax`), or uppercase if the `--upper` flag is passed. The name of a macro that the file defines keeps its case, as does any word that NASM does not know, and any operand word with arguments, such as `ABS(x)`
 - Aligns operands and comments consistently within each instruction block
 - Ensures labels appear on their own line
 - Standardises spacing inside memory operands (`[rbp-8]` → `[rbp - 8]`)

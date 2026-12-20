@@ -34,7 +34,7 @@ pub(super) fn flush_block(
         .iter()
         .map(|l| match l {
             Line::Statement { body: Some(b), .. } if !b.operands.is_empty() => {
-                Some(format_operands(&b.operands, upper))
+                Some(format_operands(&b.operands, &b.macros, upper))
             }
             _ => None,
         })

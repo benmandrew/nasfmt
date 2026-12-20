@@ -42,7 +42,7 @@ pub(super) fn format_section_directive(body: &Body, comment: Option<&str>, upper
         if body.has_raw_operands() {
             content.push_str(body.operands.join(", ").trim_end());
         } else {
-            content.push_str(&format_operands(&body.operands, upper));
+            content.push_str(&format_operands(&body.operands, &body.macros, upper));
         }
     }
     format_at_margin(content, comment)
